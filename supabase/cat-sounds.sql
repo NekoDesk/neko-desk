@@ -18,7 +18,7 @@
 
 create table if not exists public.cat_sounds (
   id         bigserial primary key,
-  role       text not null check (role in ('touch','call1','call2','water','fruit')),
+  role       text not null check (role in ('touch','call1','call2','water','fruit','alarm')),
   ord        int  not null default 0,
   name       text,
   file_url   text not null,
