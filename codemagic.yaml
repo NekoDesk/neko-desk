@@ -14,6 +14,10 @@ workflows:
         BUNDLE_ID: "com.siwon.nekodesk.mobile"
         WIDGET_BUNDLE_ID: "com.siwon.nekodesk.mobile.widget"
         TEAM_ID: "K9MGP9D5LK"
+      # Xcode 를 고정한다. 'latest' 를 따라가면 Codemagic 이 기본을 27.2 로 바꾼
+      # 2026-11-29 부터 빌드가 'Failed to archive' 로 8초 만에 멎었다 (3.6.11).
+      # 3.6.10 까지는 26 으로 잘 됐다. 올릴 때는 한 번 따로 시험해 보고 올린다.
+      xcode: "26.6"
       node: "20"
       ruby: "3.2"
     triggering:
@@ -98,6 +102,8 @@ workflows:
       - name: Set version from tag
         script: |
           TAG=${CM_TAG#v}
+          # 태그 없이 손으로 돌릴 때(브랜치 빌드)는 package.json 버전을 쓴다
+          if [ -z "$TAG" ]; then TAG=$(node -p "require('./package.json').version"); fi
           BUILD=$(($(date +%s) / 60))
           cd mobile/ios/App
           agvtool new-marketing-version "$TAG"
@@ -112,6 +118,8 @@ workflows:
 
     artifacts:
       - build/ios/ipa/*.ipa
+      # 빌드가 깨지면 화면에는 'Failed to archive' 만 나온다 — 진짜 이유는 이 로그에 있다
+      - /tmp/xcodebuild_logs/*.log
 
     publishing:
       app_store_connect:
