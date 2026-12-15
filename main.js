@@ -1013,8 +1013,11 @@ const CLOUD_KEYS = [
   'schedule','workItems','scheduleItems','blocks','fillPlan','fillRows','fillDays','fillReplace','ttFrom','ttTo','pomoOn','focusMins','breakMins','theme','language','holidayCountry'
 ];
 // '실질적으로 아무 기록도 없는가' 판정용 (cat처럼 항상 기본값이 있는 키는 제외)
+// 알람·시간표·디데이·메모만 쓰는 사람도 있다. 이것들을 빼 두면 그런 계정을
+// '빈 클라우드'로 보고 이 기기 것을 그대로 올려 계정 기록을 덮어쓴다.
 const CLOUD_CONTENT_KEYS = ['calendarNotes','diaryEntries','wishlist','wishlistDone',
-  'scheduleMemo','growthLogs','ownedAccs','fruits','harvestedFruits','pts'];
+  'scheduleMemo','growthLogs','ownedAccs','fruits','harvestedFruits','pts',
+  'alarms','blocks','ddays','memoDoc','workItems','scheduleItems'];
 
 let cloudTimer = null;         // 주기적 pull
 let cloudPushTimer = null;     // 편집이 멎으면 올리는 디바운스
@@ -1284,7 +1287,16 @@ function setCloudBase(payload) {
   setSyncState({ base: b });
 }
 
-// 게스트 기록을 계정에 합칠 때만 쓰는 병합 — 어느 쪽도 버리지 않는다
+// 게스트 기록을 계정에 합칠 때만 쓰는 병합.
+//
+// 원칙: 계정 기록이 주인이다. 게스트 기록은 '계정에 없는 것'만 더한다.
+// 예전에는 부딪히면 이 기기 값을 썼는데, 로그인이 풀려 게스트로 들어갔다가
+// 다시 로그인하면 이 기기에는 기본값(냐옹이·빈 품종)만 남아 있어서
+// 계정에 있던 고양이가 기본 고양이로 덮어써졌다.
+//  - 글자·설정 값이 다르면 계정 값
+//  - 목록은 계정 것을 그대로 두고 계정에 없는 항목만 덧붙인다
+//  - 숫자(포인트·레벨 등)는 큰 쪽 — 어느 쪽도 잃지 않는다
+//  - 메모 본문만 이어 붙인다
 const CLAIM_JOIN_FIELDS = ['scheduleMemo','text','memo','note','content'];
 function claimMergeVal(rv, lv, field) {
   if (rv === undefined || rv === null) return lv;
@@ -1292,16 +1304,19 @@ function claimMergeVal(rv, lv, field) {
   if (typeof rv === 'number' && typeof lv === 'number') return Math.max(rv, lv);
   if (Array.isArray(rv) && Array.isArray(lv)) {
     const out = rv.slice();
+    const ids = new Set(rv.map(x => (x && typeof x === 'object' && x.id != null) ? String(x.id) : null)
+                          .filter(Boolean));
     lv.forEach(x => {
+      if (x && typeof x === 'object' && x.id != null && ids.has(String(x.id))) return; // 같은 항목 — 계정 것 유지
       const s = JSON.stringify(x);
       if (!out.some(y => JSON.stringify(y) === s)) out.push(x);
     });
     return out;
   }
   if (typeof rv === 'string' && typeof lv === 'string') {
-    if (CLAIM_JOIN_FIELDS.indexOf(field) < 0) return lv;
-    if (rv === lv || rv.indexOf(lv) >= 0) return rv;
-    if (lv.indexOf(rv) >= 0) return lv;
+    if (CLAIM_JOIN_FIELDS.indexOf(field) < 0) return rv;   // 설정·이름 등은 계정 값
+    if (!lv.trim() || rv === lv || rv.indexOf(lv) >= 0) return rv;
+    if (!rv.trim()) return lv;
     return rv + String.fromCharCode(10) + lv;
   }
   if (typeof rv === 'object' && typeof lv === 'object'
@@ -1312,27 +1327,45 @@ function claimMergeVal(rv, lv, field) {
     });
     return out;
   }
-  return lv;
+  return rv;                                  // 모양이 다르면 계정 값
 }
 // 시간표는 합칠 수가 없다 — 겹쳐 놓으면 두 개가 한 자리에 포개진다.
 // 그래서 고른 쪽 것만 통째로 쓴다 (보이는 시간대·길이 설정도 따라간다).
+// 고른 쪽에 시간표가 없으면 다른 쪽 것을 쓴다 — 어느 경우에도 비워 버리지 않는다.
 const TT_PICK_KEYS = ['blocks', 'ttFrom', 'ttTo', 'ttTall'];
+function hasBlocks(d) { return !!(d && Array.isArray(d.blocks) && d.blocks.length); }
 function cloudClaimMerge(remote, local, ttPick) {
   const out = {};
   CLOUD_KEYS.forEach(k => {
     const v = claimMergeVal(remote ? remote[k] : undefined, local ? local[k] : undefined, k);
     if (v !== undefined) out[k] = v;
   });
-  if (ttPick === 'local' || ttPick === 'remote') {
-    const src = (ttPick === 'local') ? local : remote;
-    TT_PICK_KEYS.forEach(k => {
-      if (src && src[k] !== undefined) out[k] = src[k];
-      else if (k === 'blocks') out[k] = [];      // 고른 쪽에 시간표가 없으면 비운다
-    });
-  }
+  let src = (ttPick === 'local') ? local : remote;             // 기본은 계정 시간표
+  if (!hasBlocks(src)) src = (src === local) ? remote : local;
+  if (src) TT_PICK_KEYS.forEach(k => { if (src[k] !== undefined) out[k] = src[k]; });
   return out;
 }
 
+/**
+ * 클라우드 기록을 이 PC에 날짜별로 한 부씩 남겨 둔다 (최근 14일).
+ * 서버에는 이전 판이 남지 않아서, 병합이 잘못되면 되돌릴 길이 없었다.
+ * tag 를 주면(예: 'before-claim') 날짜와 상관없이 따로 한 부 더 남긴다.
+ */
+function cloudSnapshot(remote, tag) {
+  try {
+    if (!remote || !Object.keys(remote).length) return;
+    const dir = path.join(app.getPath('userData'), 'cloud-backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    const name = tag ? (day + '_' + tag + '_' + Date.now() + '.json') : (day + '.json');
+    const f = path.join(dir, name);
+    if (!tag && fs.existsSync(f)) return;                       // 오늘 것은 이미 있다
+    fs.writeFileSync(f, JSON.stringify(remote));
+    const files = fs.readdirSync(dir).filter(n => n.endsWith('.json')).sort();
+    const cut = new Date(Date.now() - 14 * 86400000).toISOString().slice(0, 10);
+    files.filter(n => n.slice(0, 10) < cut).forEach(n => { try { fs.unlinkSync(path.join(dir, n)); } catch (e) {} });
+  } catch (e) {}
+}
 function cloudSession() {
   const s = readSessionFile();
   return (s && s.sb && s.sb.token) ? s.sb : null;
@@ -1497,6 +1530,7 @@ async function cloudPull(notify) {
     cloudReady = true;
     const remote = (rows && rows.length) ? rows[0].data : null;
     const st = syncState();
+    cloudSnapshot(remote);                     // 하루 한 부 — 잘못 합쳐져도 되돌릴 수 있게
 
     if (cloudIsEmpty(remote)) {
       setSyncState({ claim: false });
@@ -1522,11 +1556,14 @@ async function cloudPull(notify) {
     // 안 올라간 내 변경이 있으면 원격으로 덮어쓰지 않고 병합해서 올린다
     if (st.claim || cloudPushTimer || st.dirty) {
       const local = await cloudReadLocal();
+      if (st.claim) cloudSnapshot(remote, 'before-claim');   // 합치기 직전 계정 기록
       let merged = st.claim ? cloudClaimMerge(remote, local, st.claimBlocks)
                             : merge3(st.base, local, remote);
       merged = applyNotesMerge(merged, local, remote);   // 일정은 항목별로 다시 판정
       merged = pickDated(merged, st.base, local, remote); // 물·비타민은 날짜를 먼저 본다
-      merged = pickWhole(merged, st.base, local, remote); // 설정 목록은 통째로
+      // 설정 목록은 통째로 — 단, 합치기 중에는 기준선이 없어 '이 기기가 고쳤다'로
+      // 잘못 읽히므로 건너뛴다 (합치기는 이미 계정 값을 골랐다)
+      if (!st.claim) merged = pickWhole(merged, st.base, local, remote);
       cloudBump();
       cloudBroadcast('cloud-apply', { data: merged, notify: st.claim ? 'claim' : '' });
       setSyncState({ claim: false, claimBlocks: '' });
@@ -1706,7 +1743,7 @@ ipcMain.handle('cloud-delete-account', async () => {
 // 게스트로 쓰던 기록을 계정에 승계할 때 렌더러가 알려준다
 // 게스트 기록 승계 — 시간표는 한쪽만 쓰므로 어느 쪽인지도 함께 받아 둔다
 ipcMain.on('cloud-mark-claim', (e, opts) => {
-  const pick = (opts && opts.blocks === 'remote') ? 'remote' : 'local';
+  const pick = (opts && opts.blocks === 'local') ? 'local' : 'remote';   // 기본은 계정 시간표
   setSyncState({ claim: true, claimBlocks: pick, dirty: true });
 });
 

@@ -7,7 +7,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '3.6.4-mobile';   // prepare-www.js가 빌드할 때 채워 넣는다
+  var APP_VERSION = '3.6.11-mobile';   // prepare-www.js가 빌드할 때 채워 넣는다
 
   // 여기가 폰이라는 표시. renderer 는 데스크톱 기준으로 짜여 있어서
   // "위젯 창"처럼 폰에 없는 개념을 가려내는 데 쓴다.
@@ -113,8 +113,10 @@
     if (typeof window.toast === 'function') window.toast(kind, title, msg);
   }
   // '실질적으로 아무 기록도 없는가' 판단용 (cat처럼 항상 기본값이 있는 키는 제외)
+  // 알람·시간표·디데이·메모만 쓰는 계정을 '빈 클라우드'로 보면 기기 것으로 덮어쓴다
   var CONTENT_KEYS = ['calendarNotes', 'diaryEntries', 'wishlist', 'wishlistDone',
-    'scheduleMemo', 'growthLogs', 'ownedAccs', 'fruits', 'harvestedFruits', 'pts'];
+    'scheduleMemo', 'growthLogs', 'ownedAccs', 'fruits', 'harvestedFruits', 'pts',
+    'alarms', 'blocks', 'ddays', 'memoDoc', 'workItems', 'scheduleItems'];
 
   /** 기록이 하나도 없는 페이로드인가 (빈 기기가 클라우드를 지우는 것 방지) */
   function isEmptyPayload(d) {
@@ -736,7 +738,10 @@
     return out;
   }
 
-  // 게스트 기록을 계정에 합칠 때만 쓰는 병합 — 어느 쪽도 버리지 않는다.
+  // 게스트 기록을 계정에 합칠 때만 쓰는 병합.
+  // 원칙: 계정 기록이 주인이다. 게스트 기록은 '계정에 없는 것'만 더한다.
+  // (예전엔 부딪히면 기기 값을 써서, 로그인이 풀렸다 다시 로그인하면 기본 고양이가
+  //  계정의 고양이를 덮어썼다.) 숫자는 큰 쪽, 메모 본문만 이어 붙인다.
   var CLAIM_JOIN_FIELDS = ['scheduleMemo', 'text', 'memo', 'note', 'content'];
   function claimMergeVal(rv, lv, field) {
     if (rv === undefined || rv === null) return lv;
@@ -744,7 +749,10 @@
     if (typeof rv === 'number' && typeof lv === 'number') return Math.max(rv, lv);
     if (Array.isArray(rv) && Array.isArray(lv)) {
       var out = rv.slice();
+      var ids = {};
+      rv.forEach(function (x) { if (x && typeof x === 'object' && x.id != null) ids[String(x.id)] = 1; });
       lv.forEach(function (x) {
+        if (x && typeof x === 'object' && x.id != null && ids[String(x.id)]) return; // 같은 항목 — 계정 것 유지
         var s = JSON.stringify(x);
         for (var i = 0; i < out.length; i++) { if (JSON.stringify(out[i]) === s) return; }
         out.push(x);
@@ -752,10 +760,9 @@
       return out;
     }
     if (typeof rv === 'string' && typeof lv === 'string') {
-      // 메모·다이어리 본문만 이어붙인다. 테마·언어 같은 설정은 기기 값 유지.
-      if (CLAIM_JOIN_FIELDS.indexOf(field) < 0) return lv;
-      if (rv === lv || rv.indexOf(lv) >= 0) return rv;
-      if (lv.indexOf(rv) >= 0) return lv;
+      if (CLAIM_JOIN_FIELDS.indexOf(field) < 0) return rv;   // 설정·이름 등은 계정 값
+      if (!lv.trim() || rv === lv || rv.indexOf(lv) >= 0) return rv;
+      if (!rv.trim()) return lv;
       return rv + '\n' + lv;
     }
     if (typeof rv === 'object' && typeof lv === 'object'
@@ -766,24 +773,21 @@
       });
       return o;
     }
-    return lv;
+    return rv;                                // 모양이 다르면 계정 값
   }
-  // 시간표는 합칠 수가 없다 — 겹쳐 놓으면 두 개가 한 자리에 포개진다.
-  // 그래서 고른 쪽 것만 통째로 쓴다 (보이는 시간대·길이 설정도 따라간다).
+  // 시간표는 합칠 수가 없다 — 고른 쪽 것만 통째로 쓴다 (기본은 계정 시간표).
+  // 고른 쪽에 시간표가 없으면 다른 쪽 것을 쓴다 — 어느 경우에도 비워 버리지 않는다.
   var TT_PICK_KEYS = ['blocks', 'ttFrom', 'ttTo', 'ttTall'];
+  function hasBlocks(d) { return !!(d && Array.isArray(d.blocks) && d.blocks.length); }
   function claimMerge(remote, local, ttPick) {
     var out = {};
     SYNC_KEYS.forEach(function (k) {
       var v = claimMergeVal(remote ? remote[k] : undefined, local ? local[k] : undefined, k);
       if (v !== undefined) out[k] = v;
     });
-    if (ttPick === 'local' || ttPick === 'remote') {
-      var src = (ttPick === 'local') ? local : remote;
-      TT_PICK_KEYS.forEach(function (k) {
-        if (src && src[k] !== undefined) out[k] = src[k];
-        else if (k === 'blocks') out[k] = [];
-      });
-    }
+    var src = (ttPick === 'local') ? local : remote;
+    if (!hasBlocks(src)) src = (src === local) ? remote : local;
+    if (src) TT_PICK_KEYS.forEach(function (k) { if (src[k] !== undefined) out[k] = src[k]; });
     return out;
   }
 
@@ -840,7 +844,7 @@
   window._mobileMarkClaim = function (opts) {
     try {
       localStorage.setItem(CLAIM_KEY, '1');
-      localStorage.setItem(CLAIM_TT_KEY, (opts && opts.blocks === 'remote') ? 'remote' : 'local');
+      localStorage.setItem(CLAIM_TT_KEY, (opts && opts.blocks === 'local') ? 'local' : 'remote');  // 기본은 계정 시간표
       localStorage.setItem(DIRTY_KEY, '1');
     } catch (e) {}
   };
@@ -986,7 +990,8 @@
                              : merge3(readBase(), loc, remote);
           merged = applyNotesMerge(merged, loc, remote);   // 일정은 항목별로 다시 판정
           merged = pickDated(merged, readBase(), loc, remote);  // 물·비타민은 날짜를 먼저 본다
-          merged = pickWhole(merged, readBase(), loc, remote);  // 설정 목록은 통째로
+          // 설정 목록은 통째로 — 합치기 중에는 기준선이 없어 기기 값이 이기므로 건너뛴다
+          if (!claim) merged = pickWhole(merged, readBase(), loc, remote);
           applyRemote(merged);
           // 기준선은 여기서 옮기지 않는다. 아직 클라우드에 올라가지 않았는데
           // 옮겨 두면 곧이은 올리기가 '나는 안 고쳤다'로 보고 예전 값을 도로 올린다.

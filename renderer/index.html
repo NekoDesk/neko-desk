@@ -2578,7 +2578,7 @@ const STRINGS = {
     claim_tt_hint:'시간표는 겹쳐 놓을 수 없어서 한쪽만 씁니다. 할 일·다이어리·메모는 둘 다 남아요.',
     claim_tt_here:'이 기기 시간표', claim_tt_here_sub:'게스트로 만든 {n}칸',
     claim_tt_acc:'계정 시간표', claim_tt_acc_sub:'다른 기기에 있던 것',
-    claim_hint:'합치면 계정에 있던 기록과 이 기기 기록이 모두 남아요. 계정 기록만 쓰면 이 기기 기록은 사라집니다.',
+    claim_hint:'계정에 있던 기록(고양이·알람·설정)은 그대로 두고, 게스트로 쓴 할 일·메모 중 계정에 없는 것만 더해요. 계정 기록만 쓰면 이 기기 기록은 사라집니다.',
     claim_merge:'✓ 계정에 합치기 (권장)', claim_drop:'계정 기록만 쓰기',
     claim_n_todo:'할 일 {n}개', claim_n_diary:'다이어리 {n}일', claim_n_block:'시간표 {n}칸',
     claim_n_dday:'디데이 {n}개', claim_n_alarm:'알람 {n}개', claim_n_memo:'메모',
@@ -2938,7 +2938,7 @@ const STRINGS = {
     claim_tt_hint:'Two timetables cannot sit on top of each other, so only one is kept. To-dos, diary and notes keep both.',
     claim_tt_here:'This device', claim_tt_here_sub:'{n} blocks made as a guest',
     claim_tt_acc:'My account', claim_tt_acc_sub:'the one from another device',
-    claim_hint:'Merging keeps both what is in the account and what is on this device. Using only the account will drop the notes on this device.',
+    claim_hint:'Your account (cat, alarms, settings) stays as it is; only guest to-dos and notes the account does not have are added. Using only the account will drop the notes on this device.',
     claim_merge:'✓ Merge into my account (recommended)', claim_drop:'Use the account only',
     claim_n_todo:'{n} to-dos', claim_n_diary:'{n} diary days', claim_n_block:'{n} timetable blocks',
     claim_n_dday:'{n} D-days', claim_n_alarm:'{n} alarms', claim_n_memo:'notes',
@@ -3298,7 +3298,7 @@ const STRINGS = {
     claim_tt_hint:'時間割は重ねられないので片方だけ使います。やること・日記・メモは両方残ります。',
     claim_tt_here:'この端末の時間割', claim_tt_here_sub:'ゲストで作った{n}枠',
     claim_tt_acc:'アカウントの時間割', claim_tt_acc_sub:'他の端末にあったもの',
-    claim_hint:'合わせるとアカウントの記録もこの端末の記録も残ります。アカウントだけを使うと、この端末の記録は消えます。',
+    claim_hint:'アカウントの記録（猫・アラーム・設定）はそのままで、ゲストで書いたやること・メモのうちアカウントにないものだけを追加します。アカウントだけを使うと、この端末の記録は消えます。',
     claim_merge:'✓ アカウントに合わせる（おすすめ）', claim_drop:'アカウントの記録だけ使う',
     claim_n_todo:'やること{n}件', claim_n_diary:'日記{n}日', claim_n_block:'時間割{n}枠',
     claim_n_dday:'D-day {n}件', claim_n_alarm:'アラーム{n}件', claim_n_memo:'メモ',
@@ -10748,20 +10748,26 @@ function _guestSummary(saved) {
 }
 
 let _claimResolve = null;
-let _claimTt = 0;              // 0 = 이 기기 시간표, 1 = 계정 시간표
+let _claimTt = 1;              // 0 = 이 기기 시간표, 1 = 계정 시간표 (기본은 계정)
+
+// 계정으로 쓰던 기기에서 게스트로 들어가며 비울 때, 원래 주인을 적어 둔다.
+// 같은 계정으로 다시 로그인하면 묻지 않고 계정 기록을 그대로 살린다.
+// (로그인이 풀려 게스트로 들어갔다 돌아온 사람에게 '게스트 기록을 합칠까요'를
+//  물으면, 기본값뿐인 이 기기 기록이 계정 기록을 덮는 쪽을 고르기 쉽다.)
+const PREV_OWNER_KEY = 'nekodesk_prev_owner';
 
 /**
  * 물어보고 답을 기다린다 — { action:'merge'|'remote'|'cancel', blocks:'local'|'remote' }
  */
 function askClaim(parts, blockCount) {
   const el = document.getElementById('claimModal');
-  if (!el) return Promise.resolve({ action: 'merge', blocks: 'local' });
+  if (!el) return Promise.resolve({ action: 'merge', blocks: 'remote' });
   const what = document.getElementById('claimWhat');
   if (what) what.textContent = parts.join(' · ');
   const cnt = document.getElementById('claimTtCount');
   if (cnt) cnt.textContent = L('claim_tt_here_sub').replace('{n}', blockCount || 0);
-  _claimTt = 0;
-  claimPickTt(0);
+  _claimTt = 1;
+  claimPickTt(1);
   claimStep1();
   el.style.display = 'flex';
   return new Promise(res => { _claimResolve = res; });
@@ -10833,6 +10839,7 @@ function enforceDataOwner(s) {
       }
     }
     localStorage.setItem(DATA_OWNER_KEY, tag);
+    localStorage.removeItem(PREV_OWNER_KEY);
   } catch(e) {}
   return false;
 }
@@ -10848,9 +10855,15 @@ async function decideDataOwner(s) {
   if (enforceDataOwner(s)) return true;        // 다른 계정 — 비우고 다시 켠다
   if (!_claimPending) return false;
   const saved = _claimPending; _claimPending = null;
+  let prev = null;
+  try { prev = localStorage.getItem(PREV_OWNER_KEY); localStorage.removeItem(PREV_OWNER_KEY); } catch (e) {}
   const parts = _guestSummary(saved);
-  if (!parts.length) return false;
-  const ans = await askClaim(parts, (saved.blocks || []).length);
+  // 같은 계정이 잠깐 게스트로 나갔다 돌아왔다 — 묻지 않고 계정 우선으로 합친다.
+  // 게스트로 더한 할 일·메모는 계정에 없는 것만 붙고, 계정 기록은 그대로다.
+  const sameOwner = !!(prev && _ownerMatches(prev, s));
+  const ans = (!parts.length || sameOwner)
+    ? { action: 'merge', blocks: 'remote' }
+    : await askClaim(parts, (saved.blocks || []).length);
   if (ans.action === 'cancel') {                 // 로그인을 없던 일로
     try { if (window.electronAPI && window.electronAPI.logout) await window.electronAPI.logout(); } catch (e) {}
     location.reload();
@@ -10908,7 +10921,11 @@ function doGuestLogin(){
     // 기록은 클라우드에 있으니 그 계정으로 다시 로그인하면 돌아온다.
     let owner = null;
     try { owner = localStorage.getItem(DATA_OWNER_KEY); } catch(e) {}
-    if (owner && owner !== 'guest') { _wipeForOwner('guest'); return; }
+    if (owner && owner !== 'guest') {
+      try { localStorage.setItem(PREV_OWNER_KEY, owner); } catch(e) {}
+      _wipeForOwner('guest');
+      return;
+    }
     applySession(res);
   });
 }
